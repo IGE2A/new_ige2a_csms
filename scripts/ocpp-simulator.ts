@@ -1,17 +1,37 @@
 /**
  * Simulador de carregador OCPP 1.6J.
  *
- * Uso como CLI:
+ * Uso como CLI (CSMS unico):
  *   npm run client -- --url ws://127.0.0.1:3100 --id TEISON-TEST-01
+ *
+ * Uso como CLI (dual CSMS — ANTIGO + NOVO com o MESMO chargePointId):
+ *   npm run client -- --url wss://api.ige2a.app.br --url wss://csms-next.34.148.28.79.nip.io --id IGE2A-SIM-LOCAL-01
+ *
+ * No modo dual o carregador mantem um socket OCPP para cada CSMS. O estado de
+ * sessao (conector, energia) e compartilhado, mas cada socket tem o seu proprio
+ * `transactionId` (autoridade de fio de cada CSMS). As CALLs de operacao
+ * (StatusNotification/StartTransaction/MeterValues/StopTransaction) sao
+ * espelhadas: `RemoteStartTransaction`/`RemoteStopTransaction` podem chegar de
+ * qualquer um dos CSMS e o ciclo completo e refletido nos demais.
  *
  * Reutilizavel por testes de integracao (exporta a classe OcppSimulator).
  */
 import { WebSocket } from 'ws';
 import { parseOcppFrame, serializeCallError, serializeCallResult } from '../src/ocpp/protocol';
 
-export interface SimulatorOptions {
+/** Endpoint (CSMS) para o qual o simulador abre uma conexao OCPP. */
+export interface SimulatorEndpoint {
+  /** Rotulo de log (ex.: 'ANTIGO', 'NOVO'). */
+  label?: string;
   /** URL base do CSMS, ex.: ws://127.0.0.1:3100 (sem o path). */
   baseUrl: string;
+}
+
+export interface SimulatorOptions {
+  /** Endpoint primario (compat). Ignorado quando `endpoints` e informado. */
+  baseUrl?: string;
+  /** Multiplos CSMS (dual). Quando informado, sobrepoe `baseUrl`. */
+  endpoints?: SimulatorEndpoint[];
   chargePointId: string;
   /** Subprotocolo oferecido no handshake (default: 'ocpp1.6'). */
   protocol?: string | null;
@@ -45,32 +65,50 @@ export interface SimulatorOptions {
   firmwareVersion?: string;
 }
 
+/** Estado por socket (uma conexao OCPP por CSMS). */
+interface SocketState {
+  label: string;
+  baseUrl: string;
+  ws: WebSocket | null;
+  bootUniqueId: string | null;
+  startTransactionCallId: string | null;
+  activeTransactionId: number | null;
+  heartbeatTimer: ReturnType<typeof setInterval> | null;
+  heartbeatIntervalMs: number;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  reconnectAttempts: number;
+  successfulReconnects: number;
+  hasConnected: boolean;
+}
+
 export class OcppSimulator {
-  private readonly opts: Required<Omit<SimulatorOptions, 'protocol'>> & { protocol: string | null };
-  private ws: WebSocket | null = null;
-  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly opts: Required<Omit<SimulatorOptions, 'protocol' | 'baseUrl' | 'endpoints'>> & {
+    protocol: string | null;
+  };
+  private readonly sockets: SocketState[];
   private callSequence = 0;
-  private reconnectAttempts = 0;
-  private successfulReconnects = 0;
-  private hasConnected = false;
   private intentionalStop = false;
-  private bootUniqueId: string | null = null;
-  /** Timer do fluxo periodico de MeterValues durante a recarga. */
+  /** Timer do fluxo periodico de MeterValues (compartilhado entre os sockets). */
   private meterTimer: ReturnType<typeof setInterval> | null = null;
-  /** Transacao ativa atribuida pelo CSMS (apos o CALLRESULT de StartTransaction). */
-  private activeTransactionId: number | null = null;
-  /** Conector em uso pela transacao ativa. */
+  /** Conector em uso pela transacao ativa (estado fisico compartilhado). */
   private activeConnectorId: number | null = null;
-  /** uniqueId do CALL StartTransaction aguardando CALLRESULT. */
-  private startTransactionCallId: string | null = null;
+  /** True enquanto houver uma sessao de recarga em andamento. */
+  private sessionActive = false;
   /** Energia acumulada reportada (Wh), cresce conforme meterPowerW. */
   private energyWh = 0;
   heartbeatIntervalMs: number;
 
   constructor(options: SimulatorOptions) {
+    const endpoints: SimulatorEndpoint[] =
+      options.endpoints && options.endpoints.length > 0
+        ? options.endpoints
+        : options.baseUrl
+          ? [{ baseUrl: options.baseUrl }]
+          : [];
+    if (endpoints.length === 0) {
+      throw new Error('OcppSimulator: informe `baseUrl` ou `endpoints` com pelo menos um CSMS');
+    }
     this.opts = {
-      baseUrl: options.baseUrl,
       chargePointId: options.chargePointId,
       protocol: options.protocol === undefined ? 'ocpp1.6' : options.protocol,
       heartbeatIntervalMs: options.heartbeatIntervalMs ?? 60_000,
@@ -88,123 +126,160 @@ export class OcppSimulator {
       firmwareVersion: options.firmwareVersion ?? '1.0.0-sim',
     };
     this.heartbeatIntervalMs = this.opts.heartbeatIntervalMs;
+    this.sockets = endpoints.map((endpoint, index) => ({
+      label: endpoint.label ?? `csms-${index + 1}`,
+      baseUrl: endpoint.baseUrl,
+      ws: null,
+      bootUniqueId: null,
+      startTransactionCallId: null,
+      activeTransactionId: null,
+      heartbeatTimer: null,
+      heartbeatIntervalMs: this.opts.heartbeatIntervalMs,
+      reconnectTimer: null,
+      reconnectAttempts: 0,
+      successfulReconnects: 0,
+      hasConnected: false,
+    }));
   }
 
+  private urlFor(sock: SocketState): string {
+    return `${sock.baseUrl}/ocpp/CentralSystemService/${encodeURIComponent(this.opts.chargePointId)}`;
+  }
+
+  /** URL do primeiro endpoint (compat). */
   get url(): string {
-    return `${this.opts.baseUrl}/ocpp/CentralSystemService/${encodeURIComponent(this.opts.chargePointId)}`;
+    return this.urlFor(this.sockets[0]);
   }
 
-  /** Subprotocolo efetivamente negociado no handshake. */
+  /** Subprotocolo efetivamente negociado no primeiro socket. */
   get negotiatedProtocol(): string {
-    return this.ws?.protocol ?? '';
+    return this.sockets[0]?.ws?.protocol ?? '';
   }
 
+  /** True se houver ao menos um socket aberto. */
   get isConnected(): boolean {
-    return this.ws?.readyState === WebSocket.OPEN;
+    return this.sockets.some((sock) => sock.ws?.readyState === WebSocket.OPEN);
   }
 
+  /** Soma das reconexoes bem-sucedidas em todos os endpoints. */
   get reconnectCount(): number {
-    return this.successfulReconnects;
+    return this.sockets.reduce((total, sock) => total + sock.successfulReconnects, 0);
   }
 
   connect(): Promise<void> {
     this.intentionalStop = false;
-    if (this.ws?.readyState === WebSocket.OPEN) return Promise.resolve();
-    if (this.ws?.readyState === WebSocket.CONNECTING) {
-      return Promise.reject(new Error('Conexao do simulador ja esta em andamento'));
-    }
-    return this.openSocket();
+    return Promise.all(this.sockets.map((sock) => this.connectSocket(sock))).then(() => undefined);
   }
 
-  private openSocket(): Promise<void> {
+  private connectSocket(sock: SocketState): Promise<void> {
+    if (sock.ws?.readyState === WebSocket.OPEN) return Promise.resolve();
+    if (sock.ws?.readyState === WebSocket.CONNECTING) {
+      return Promise.reject(new Error('Conexao do simulador ja esta em andamento'));
+    }
+    return this.openSocket(sock);
+  }
+
+  private openSocket(sock: SocketState): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const ws = this.opts.protocol
-        ? new WebSocket(this.url, this.opts.protocol, { handshakeTimeout: 10_000 })
-        : new WebSocket(this.url, { handshakeTimeout: 10_000 });
-      this.ws = ws;
+        ? new WebSocket(this.urlFor(sock), this.opts.protocol, { handshakeTimeout: 10_000 })
+        : new WebSocket(this.urlFor(sock), { handshakeTimeout: 10_000 });
+      sock.ws = ws;
       let opened = false;
 
       ws.on('open', () => {
         opened = true;
-        if (this.hasConnected) this.successfulReconnects += 1;
-        this.hasConnected = true;
-        this.reconnectAttempts = 0;
-        this.bootUniqueId = this.sendBoot();
-        if (!this.opts.respectServerInterval) this.scheduleHeartbeat(this.opts.heartbeatIntervalMs);
+        if (sock.hasConnected) sock.successfulReconnects += 1;
+        sock.hasConnected = true;
+        sock.reconnectAttempts = 0;
+        sock.bootUniqueId = this.sendCall(sock, 'BootNotification', {
+          chargePointVendor: this.opts.vendor,
+          chargePointModel: this.opts.model,
+          firmwareVersion: this.opts.firmwareVersion,
+        });
+        if (!this.opts.respectServerInterval) this.scheduleHeartbeat(sock, this.opts.heartbeatIntervalMs);
         // Reconexao durante recarga ativa: reprojeta status e retoma o fluxo de MeterValues.
-        if (this.activeTransactionId !== null) {
+        if (this.sessionActive) {
           this.sendStatusNotification(this.activeConnectorId ?? 1, 'Charging');
           this.startMeterStream();
         }
         resolve();
       });
-      ws.on('message', (data) => this.onMessage(data.toString()));
+      ws.on('message', (data) => this.onMessage(sock, data.toString()));
       ws.on('error', (err) => {
         if (!opened) reject(err);
       });
       ws.on('close', (code, reason) => {
-        if (this.ws !== ws) return;
-        this.ws = null;
-        this.bootUniqueId = null;
-        this.clearHeartbeat();
-        this.stopMeterStream();
-        if (!this.intentionalStop && this.opts.autoReconnect) this.scheduleReconnect(code, reason.toString());
+        if (sock.ws !== ws) return;
+        sock.ws = null;
+        sock.bootUniqueId = null;
+        this.clearHeartbeat(sock);
+        if (!this.intentionalStop && this.opts.autoReconnect) this.scheduleReconnect(sock, code, reason.toString());
       });
     });
   }
 
-  private scheduleReconnect(code: number, reason: string): void {
-    if (this.reconnectTimer || this.intentionalStop) return;
-    this.reconnectAttempts += 1;
+  private scheduleReconnect(sock: SocketState, code: number, reason: string): void {
+    if (sock.reconnectTimer || this.intentionalStop) return;
+    sock.reconnectAttempts += 1;
     const delay = Math.min(
-      this.opts.reconnectDelayMs * 2 ** Math.min(this.reconnectAttempts - 1, 10),
+      this.opts.reconnectDelayMs * 2 ** Math.min(sock.reconnectAttempts - 1, 10),
       this.opts.maxReconnectDelayMs,
     );
     // eslint-disable-next-line no-console
     console.warn(
-      `[SIM] conexao encerrada (${code}${reason ? `:${reason}` : ''}); tentativa ${this.reconnectAttempts} em ${delay}ms`,
+      `[SIM][${sock.label}] conexao encerrada (${code}${reason ? `:${reason}` : ''}); tentativa ${sock.reconnectAttempts} em ${delay}ms`,
     );
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      void this.openSocket().catch((err: unknown) => {
+    sock.reconnectTimer = setTimeout(() => {
+      sock.reconnectTimer = null;
+      void this.openSocket(sock).catch((err: unknown) => {
         // O evento close agenda a proxima tentativa; este log preserva a causa do handshake falho.
         // eslint-disable-next-line no-console
-        console.warn(`[SIM] tentativa de reconexao falhou: ${String((err as Error)?.message ?? err)}`);
+        console.warn(`[SIM][${sock.label}] tentativa de reconexao falhou: ${String((err as Error)?.message ?? err)}`);
       });
     }, delay);
   }
 
-  private sendBoot(): string {
-    return this.call('BootNotification', {
-      chargePointVendor: this.opts.vendor,
-      chargePointModel: this.opts.model,
-      firmwareVersion: this.opts.firmwareVersion,
-    });
+  private nextUniqueId(): string {
+    this.callSequence += 1;
+    return `${this.opts.chargePointId}-${this.callSequence}`;
   }
 
-  private call(action: string, payload: unknown): string {
-    this.callSequence += 1;
-    const uniqueId = `${this.opts.chargePointId}-${this.callSequence}`;
-    this.send([2, uniqueId, action, payload]);
+  /** Envia uma CALL para um socket especifico; retorna o uniqueId. */
+  private sendCall(sock: SocketState, action: string, payload: unknown): string {
+    const uniqueId = this.nextUniqueId();
+    this.sendToSocket(sock, [2, uniqueId, action, payload]);
     return uniqueId;
   }
 
-  private send(frame: unknown): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(frame));
+  /** Envia uma CALL espelhada para todos os sockets conectados; retorna o uniqueId. */
+  private broadcastCall(action: string, payload: unknown): string {
+    const uniqueId = this.nextUniqueId();
+    this.broadcast([2, uniqueId, action, payload]);
+    return uniqueId;
   }
 
-  private scheduleHeartbeat(intervalMs: number): void {
-    this.clearHeartbeat();
+  private sendToSocket(sock: SocketState, frame: unknown): void {
+    if (sock.ws && sock.ws.readyState === WebSocket.OPEN) sock.ws.send(JSON.stringify(frame));
+  }
+
+  private broadcast(frame: unknown): void {
+    for (const sock of this.sockets) this.sendToSocket(sock, frame);
+  }
+
+  private scheduleHeartbeat(sock: SocketState, intervalMs: number): void {
+    this.clearHeartbeat(sock);
+    sock.heartbeatIntervalMs = intervalMs;
     this.heartbeatIntervalMs = intervalMs;
-    this.heartbeatTimer = setInterval(() => this.call('Heartbeat', {}), intervalMs);
+    sock.heartbeatTimer = setInterval(() => this.sendCall(sock, 'Heartbeat', {}), intervalMs);
   }
 
-  private clearHeartbeat(): void {
-    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
-    this.heartbeatTimer = null;
+  private clearHeartbeat(sock: SocketState): void {
+    if (sock.heartbeatTimer) clearInterval(sock.heartbeatTimer);
+    sock.heartbeatTimer = null;
   }
 
-  private onMessage(raw: string): void {
+  private onMessage(sock: SocketState, raw: string): void {
     const parsed = parseOcppFrame(raw);
     if (!parsed.ok) return;
     const frame = parsed.frame;
@@ -212,25 +287,25 @@ export class OcppSimulator {
     if (frame.messageTypeId === 3) {
       // Resposta a um CALL nosso (BootNotification/Heartbeat/StartTransaction/StopTransaction).
       const result = frame.payload as Record<string, unknown> | null;
-      if (frame.uniqueId === this.bootUniqueId) {
-        this.bootUniqueId = null;
+      if (frame.uniqueId === sock.bootUniqueId) {
+        sock.bootUniqueId = null;
         if (result && (result as { status?: string }).status === 'Accepted') {
           this.sendStatusNotification(1, 'Available');
         }
       }
-      if (frame.uniqueId === this.startTransactionCallId) {
-        this.startTransactionCallId = null;
+      if (frame.uniqueId === sock.startTransactionCallId) {
+        sock.startTransactionCallId = null;
         const transactionId = result?.transactionId;
         // Ignora CALLRESULT tardio se a sessao ja foi encerrada (conector liberado).
-        if (typeof transactionId === 'number' && this.activeConnectorId !== null) {
-          this.activeTransactionId = transactionId;
+        if (typeof transactionId === 'number' && this.sessionActive) {
+          sock.activeTransactionId = transactionId;
           // eslint-disable-next-line no-console
           console.log(
-            `[SIM] recarga iniciada: transactionId=${transactionId} conector=${this.activeConnectorId ?? 1}`,
+            `[SIM][${sock.label}] recarga iniciada: transactionId=${transactionId} conector=${this.activeConnectorId ?? 1}`,
           );
           this.startMeterStream();
         } else if (typeof transactionId === 'number') {
-          this.call('StopTransaction', {
+          this.sendCall(sock, 'StopTransaction', {
             transactionId,
             meterStop: 0,
             timestamp: new Date().toISOString(),
@@ -238,11 +313,16 @@ export class OcppSimulator {
           });
         } else {
           // eslint-disable-next-line no-console
-          console.warn(`[SIM] StartTransaction nao retornou transactionId: ${JSON.stringify(result)}`);
+          console.warn(`[SIM][${sock.label}] StartTransaction nao retornou transactionId: ${JSON.stringify(result)}`);
         }
       }
-      if (result && typeof result.interval === 'number' && result.interval > 0 && this.heartbeatTimer === null) {
-        this.scheduleHeartbeat((result.interval as number) * 1000);
+      if (
+        result &&
+        typeof result.interval === 'number' &&
+        result.interval > 0 &&
+        sock.heartbeatTimer === null
+      ) {
+        this.scheduleHeartbeat(sock, (result.interval as number) * 1000);
       }
       return;
     }
@@ -250,13 +330,13 @@ export class OcppSimulator {
     if (frame.messageTypeId === 4) return;
 
     if (frame.messageTypeId === 2) {
-      // CALL iniciado pelo CSMS: responde com CALLRESULT adequado.
-      const response = this.handleCsmsCall(frame.action ?? '', frame.payload);
-      this.send([3, frame.uniqueId, response]);
+      // CALL iniciado pelo CSMS: responde com CALLRESULT adequado no mesmo socket.
+      const response = this.handleCsmsCall(sock, frame.action ?? '', frame.payload);
+      this.sendToSocket(sock, [3, frame.uniqueId, response]);
     }
   }
 
-  private handleCsmsCall(action: string, payload: unknown): unknown {
+  private handleCsmsCall(sock: SocketState, action: string, payload: unknown): unknown {
     switch (action) {
       case 'RemoteStartTransaction': {
         if (!this.opts.simulateCharging) return { status: 'Accepted' };
@@ -264,7 +344,7 @@ export class OcppSimulator {
         const connectorId = typeof request.connectorId === 'number' ? request.connectorId : 1;
         const idTag =
           typeof request.idTag === 'string' && request.idTag.length > 0 ? request.idTag : this.opts.chargePointId;
-        queueMicrotask(() => this.beginChargeSession(connectorId, idTag));
+        queueMicrotask(() => this.beginChargeSession(connectorId, idTag, sock.label));
         return { status: 'Accepted' };
       }
       case 'RemoteStopTransaction':
@@ -304,7 +384,7 @@ export class OcppSimulator {
   private sendTriggeredMessage(action: string, connectorId: number): void {
     switch (action) {
       case 'Heartbeat':
-        this.call('Heartbeat', {});
+        this.broadcastCall('Heartbeat', {});
         break;
       case 'StatusNotification':
         this.sendStatusNotification(connectorId, 'Available');
@@ -317,13 +397,18 @@ export class OcppSimulator {
     }
   }
 
-  /** Envia um StatusNotification (util para testes). */
+  /** Envia um StatusNotification para todos os CSMS conectados (util para testes). */
   sendStatusNotification(connectorId: number, status = 'Available'): void {
-    this.call('StatusNotification', { connectorId, status, errorCode: 'NoError', timestamp: new Date().toISOString() });
+    this.broadcastCall('StatusNotification', {
+      connectorId,
+      status,
+      errorCode: 'NoError',
+      timestamp: new Date().toISOString(),
+    });
   }
 
   sendMeterValues(connectorId = 1): void {
-    this.call('MeterValues', {
+    this.broadcastCall('MeterValues', {
       connectorId,
       meterValue: [
         {
@@ -337,47 +422,55 @@ export class OcppSimulator {
     });
   }
 
-  /** Inicia a recarga: Preparing -> Charging -> StartTransaction. */
-  private beginChargeSession(connectorId: number, idTag: string): void {
-    if (!this.isConnected || this.activeTransactionId !== null || this.startTransactionCallId !== null) return;
+  /** Inicia a recarga: Preparing -> Charging -> StartTransaction (espelhado). */
+  private beginChargeSession(connectorId: number, idTag: string, originLabel: string): void {
+    if (!this.isConnected || this.sessionActive) return;
+    this.sessionActive = true;
     this.activeConnectorId = connectorId;
     this.energyWh = 0;
     // eslint-disable-next-line no-console
-    console.log(`[SIM] RemoteStart aceito; iniciando recarga no conector ${connectorId}`);
+    console.log(`[SIM] RemoteStart aceito (origem=${originLabel}); iniciando recarga no conector ${connectorId}`);
     this.sendStatusNotification(connectorId, 'Preparing');
     this.sendStatusNotification(connectorId, 'Charging');
-    this.startTransactionCallId = this.call('StartTransaction', {
+    const uniqueId = this.broadcastCall('StartTransaction', {
       connectorId,
       idTag,
       meterStart: 0,
       timestamp: new Date().toISOString(),
     });
+    for (const sock of this.sockets) {
+      if (sock.ws?.readyState === WebSocket.OPEN) sock.startTransactionCallId = uniqueId;
+    }
   }
 
-  /** Encerra a recarga: StopTransaction + StatusNotification(Available). */
+  /** Encerra a recarga: StopTransaction (por socket) + StatusNotification(Available). */
   private endChargeSession(reason: string): void {
     const connectorId = this.activeConnectorId ?? 1;
     this.stopMeterStream();
-    if (this.activeTransactionId !== null) {
-      this.call('StopTransaction', {
-        transactionId: this.activeTransactionId,
-        meterStop: Math.round(this.energyWh),
-        timestamp: new Date().toISOString(),
-        reason,
-      });
-      // eslint-disable-next-line no-console
-      console.log(
-        `[SIM] recarga encerrada: transactionId=${this.activeTransactionId} energia=${Math.round(this.energyWh)}Wh motivo=${reason}`,
-      );
+    const meterStop = Math.round(this.energyWh);
+    for (const sock of this.sockets) {
+      if (sock.activeTransactionId !== null) {
+        this.sendCall(sock, 'StopTransaction', {
+          transactionId: sock.activeTransactionId,
+          meterStop,
+          timestamp: new Date().toISOString(),
+          reason,
+        });
+        // eslint-disable-next-line no-console
+        console.log(
+          `[SIM][${sock.label}] recarga encerrada: transactionId=${sock.activeTransactionId} energia=${meterStop}Wh motivo=${reason}`,
+        );
+        sock.activeTransactionId = null;
+      }
     }
-    this.activeTransactionId = null;
+    this.sessionActive = false;
     this.activeConnectorId = null;
     this.sendStatusNotification(connectorId, 'Available');
   }
 
   /** Inicia o envio periodico de MeterValues enquanto houver transacao ativa. */
   private startMeterStream(): void {
-    if (!this.isConnected || this.activeTransactionId === null) return;
+    if (!this.isConnected || !this.sessionActive) return;
     this.stopMeterStream();
     this.sendChargingMeterValues();
     this.meterTimer = setInterval(() => this.sendChargingMeterValues(), this.opts.meterIntervalMs);
@@ -389,22 +482,27 @@ export class OcppSimulator {
   }
 
   private sendChargingMeterValues(): void {
-    if (!this.isConnected || this.activeTransactionId === null) return;
+    if (!this.sessionActive) return;
+    const active = this.sockets.filter((sock) => sock.activeTransactionId !== null);
+    if (active.length === 0) return;
     this.energyWh += (this.opts.meterPowerW * this.opts.meterIntervalMs) / 3_600_000;
-    this.call('MeterValues', {
-      connectorId: this.activeConnectorId ?? 1,
-      transactionId: this.activeTransactionId,
-      meterValue: [
-        {
-          timestamp: new Date().toISOString(),
-          sampledValue: [
-            { value: String(Math.round(this.energyWh)), measurand: 'Energy.Active.Import.Register', unit: 'Wh' },
-            { value: String(this.opts.meterPowerW), measurand: 'Power.Active.Import', unit: 'W' },
-            { value: '28.5', measurand: 'Temperature', unit: 'Celsius' },
-          ],
-        },
-      ],
-    });
+    const meterValue = [
+      {
+        timestamp: new Date().toISOString(),
+        sampledValue: [
+          { value: String(Math.round(this.energyWh)), measurand: 'Energy.Active.Import.Register', unit: 'Wh' },
+          { value: String(this.opts.meterPowerW), measurand: 'Power.Active.Import', unit: 'W' },
+          { value: '28.5', measurand: 'Temperature', unit: 'Celsius' },
+        ],
+      },
+    ];
+    for (const sock of active) {
+      this.sendCall(sock, 'MeterValues', {
+        connectorId: this.activeConnectorId ?? 1,
+        transactionId: sock.activeTransactionId,
+        meterValue,
+      });
+    }
   }
 
   private asRecord(payload: unknown): Record<string, unknown> {
@@ -415,18 +513,21 @@ export class OcppSimulator {
 
   /** Envia um frame bruto invalido (teste de robustez/parse). */
   sendRaw(raw: string): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(raw);
+    for (const sock of this.sockets) {
+      if (sock.ws && sock.ws.readyState === WebSocket.OPEN) sock.ws.send(raw);
+    }
   }
 
-  /** Espera ate a conexao fechar. */
+  /** Espera ate o primeiro socket fechar. */
   waitClose(timeoutMs = 5000): Promise<boolean> {
+    const sock = this.sockets[0];
     return new Promise((resolve) => {
-      if (!this.ws) {
+      if (!sock?.ws) {
         resolve(false);
         return;
       }
       const timer = setTimeout(() => resolve(false), timeoutMs);
-      this.ws.once('close', () => {
+      sock.ws.once('close', () => {
         clearTimeout(timer);
         resolve(true);
       });
@@ -435,15 +536,18 @@ export class OcppSimulator {
 
   stop(): void {
     this.intentionalStop = true;
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = null;
-    this.clearHeartbeat();
-    this.stopMeterStream();
-    const ws = this.ws;
-    this.ws = null;
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-      ws.close(1000, 'simulator stopped');
+    for (const sock of this.sockets) {
+      if (sock.reconnectTimer) clearTimeout(sock.reconnectTimer);
+      sock.reconnectTimer = null;
+      this.clearHeartbeat(sock);
+      const ws = sock.ws;
+      sock.ws = null;
+      sock.bootUniqueId = null;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close(1000, 'simulator stopped');
+      }
     }
+    this.stopMeterStream();
   }
 }
 
@@ -463,14 +567,34 @@ async function runCli(): Promise<void> {
     const index = args.indexOf(`--${name}`);
     return index >= 0 && args[index + 1] ? String(args[index + 1]) : fallback;
   };
-  const baseUrl = get('url', 'ws://127.0.0.1:3100');
+  const getAll = (name: string): string[] => {
+    const values: string[] = [];
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i] === `--${name}` && args[i + 1]) {
+        values.push(String(args[i + 1]));
+        i += 1;
+      }
+    }
+    return values;
+  };
+  const urls = getAll('url');
+  const baseUrls = urls.length > 0 ? urls : ['ws://127.0.0.1:3100'];
   const chargePointId = get('id', 'TEISON-SIM-01');
   const protocolArg = get('protocol', 'ocpp1.6');
   const protocol = protocolArg === 'none' ? null : protocolArg;
 
-  const simulator = new OcppSimulator({ baseUrl, chargePointId, protocol });
+  const simulator = new OcppSimulator({
+    endpoints: baseUrls.map((baseUrl, index) => ({
+      baseUrl,
+      label: baseUrls.length > 1 ? (index === 0 ? 'ANTIGO' : index === 1 ? 'NOVO' : `csms-${index + 1}`) : undefined,
+    })),
+    chargePointId,
+    protocol,
+  });
   // eslint-disable-next-line no-console
-  console.log(`[SIM] conectando em ${simulator.url} (subprotocolo=${protocol ?? 'nenhum'})`);
+  console.log(
+    `[SIM] conectando em ${baseUrls.join(', ')} (chargePointId=${chargePointId}, subprotocolo=${protocol ?? 'nenhum'})`,
+  );
   const shutdown = (): void => {
     simulator.stop();
     process.exit(0);
